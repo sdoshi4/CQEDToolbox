@@ -40,7 +40,36 @@ def _scq():
             "scqubits is required for the fluxonium theory fit. "
             "Install it with: pip install 'cqedtoolbox[theory]'"
         ) from exc
+    _patch_scqubits_sparse(scqubits)
     return scqubits
+
+
+def _patch_scqubits_sparse(scqubits):
+    """Make scqubits accept qutip >= 5.3, which hands back scipy sparse *arrays*.
+
+    scqubits 4.3.1 converts every qutip operator with
+    `Qobj_to_scipy_csc_matrix` and then type-checks the result against
+    `csc_matrix`.  From qutip 5.3 that conversion yields a `csc_array`, which
+    is not a `csc_matrix` subclass, so building any HilbertSpace Hamiltonian
+    fails with "Unsupported operator type: csc_array".  Wrapping the converter
+    to return a `csc_matrix` restores the type scqubits expects; it is a no-op
+    on older qutip.  Patched once, in every module that imported the name.
+    """
+    import scipy.sparse as sparse
+    from scqubits.utils import misc, spectrum_utils
+    import scqubits.utils as utils
+
+    original = misc.Qobj_to_scipy_csc_matrix
+    if getattr(original, "_csc_matrix_patch", False):
+        return
+
+    def to_csc_matrix(qobj):
+        return sparse.csc_matrix(original(qobj))
+
+    to_csc_matrix._csc_matrix_patch = True
+    for module in (misc, spectrum_utils, utils):
+        if hasattr(module, "Qobj_to_scipy_csc_matrix"):
+            module.Qobj_to_scipy_csc_matrix = to_csc_matrix
 
 
 # ---------------------------------------------------------------------------
