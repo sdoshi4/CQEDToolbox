@@ -28,14 +28,19 @@ from labcore.measurement.record import record_as, independent, dependent
 from labcore.measurement.storage import run_and_save_sweep
 from labcore.measurement.sweep import Sweep, pointer, sweep_parameter
 from labcore.protocols.base import (CheckResult, Correction, CorrectionParameter,
-                                    ProtocolOperation)
+                                    PlatformTypes, ProtocolOperation)
 
-from cqedtoolbox.measurement_lib.qick.single_transmon_v2 import PulseProbeSpectroscopy
+from cqedtoolbox.measurement_lib.qick.single_transmon_v2 import (
+    ContinuousWaveSpectroscopy, PulseProbeSpectroscopy,
+)
 from flux_offset.symmetry import extract_resonator_signal
 
+from operations.fluxonium.cw_fit import cw_fit
 from operations.fluxonium.fluxonium_spectrum import (
     dispersive_shift, fluxonium_f01,
 )
+from operations.fluxonium.res_spec_vs_flux import fit_lorentzian_notches
+from cqedtoolbox.protocols.operations.single_qubit.res_spec import ResonatorSpectroscopy
 from cqedtoolbox.protocols.operations.single_qubit.sat_spec import (
     AveragingIncreaseFactor, IncreaseAveragingCorrection, IncreasePowerCorrection,
     MaxAveragingIncreases, MaxPowerIncreases, PowerIncreaseFactor, SNRThreshold,
@@ -49,6 +54,13 @@ from parameters import (
     SaturationSpecDriveGain, SaturationSpecSteps, StartSaturationSpecFrequency,
     ZeroFluxCurrent,
 )
+from instrumentserver.helpers import nestedAttributeFromString
+from parameters import (
+    _opx_tone, opx_drive_path, opx_max_if, opx_place_lo, opx_ssb_to_mhz,
+)
+from cqedtoolbox.instruments.opx import sweep as qmsweep
+from cqedtoolbox.measurement_lib.opx import fluxonium_supplement as flxm
+from cqedtoolbox.measurement_lib.opx.protocol_sweeps import opx_freq_sweep
 
 logger = logging.getLogger(__name__)
 
@@ -205,6 +217,12 @@ class SatSpecVsFluxMinGoodFraction(CorrectionParameter):
     def _qick_setter(self, value):
         self.params.corrections.sat_spec_vs_flux.min_good_fraction(value)
 
+    def _opx_getter(self):
+        return self.params.corrections.sat_spec_vs_flux.min_good_fraction()
+
+    def _opx_setter(self, value):
+        self.params.corrections.sat_spec_vs_flux.min_good_fraction(value)
+
 
 @dataclass
 class SatSpecVsFluxSpanFactor(CorrectionParameter):
@@ -217,6 +235,12 @@ class SatSpecVsFluxSpanFactor(CorrectionParameter):
     def _qick_setter(self, value):
         self.params.corrections.sat_spec_vs_flux.span_factor(value)
 
+    def _opx_getter(self):
+        return self.params.corrections.sat_spec_vs_flux.span_factor()
+
+    def _opx_setter(self, value):
+        self.params.corrections.sat_spec_vs_flux.span_factor(value)
+
 
 @dataclass
 class SatSpecVsFluxMaxSpanIncreases(CorrectionParameter):
@@ -227,6 +251,12 @@ class SatSpecVsFluxMaxSpanIncreases(CorrectionParameter):
         return int(self.params.corrections.sat_spec_vs_flux.max_span_increases())
 
     def _qick_setter(self, value):
+        self.params.corrections.sat_spec_vs_flux.max_span_increases(value)
+
+    def _opx_getter(self):
+        return int(self.params.corrections.sat_spec_vs_flux.max_span_increases())
+
+    def _opx_setter(self, value):
         self.params.corrections.sat_spec_vs_flux.max_span_increases(value)
 
 
@@ -257,6 +287,52 @@ class WidenSpanCorrection(Correction):
 
     def report_output(self) -> str:
         return self._last_change
+
+
+class ContinuousWaveFallbackCorrection(Correction):
+    """Half flux only: switch pulse probe -> continuous wave when the
+    resonator shows a single notch there.
+
+    One notch at half flux means the qubit's dispersive shift is unresolved,
+    so a pump that finishes before the readout leaves little contrast, while
+    CW (drive and readout together) still shows the line.  Widening the pump
+    span cannot fix that, which is why this replaces WidenSpanCorrection for
+    the half window.
+
+    The resonator trace is taken inside `can_apply` (once, cached) because
+    the notch count *is* the applicability test: when it is not one, the
+    framework moves straight on to the power / averaging corrections instead
+    of spending an attempt on an unchanged re-measurement.
+    """
+
+    name = "cw_fallback"
+    description = "Switch half-flux spectroscopy from PulseProbe to Continuous Wave"
+    triggered_by = "flux_coverage"
+
+    def __init__(self, operation):
+        self.operation = operation
+        self._n_notches: int | None = None
+        self._applied = False
+
+    def can_apply(self) -> bool:
+        if self._applied:
+            return False
+        if self._n_notches is None:
+            self._n_notches = self.operation._count_half_flux_notches()
+            if self._n_notches == 2:
+                # TODO: postselected PulseProbe spectroscopy for the two-notch case.
+                logger.warning("two notches at half flux; postselected PulseProbe "
+                               "not implemented yet -- skipping CW fallback")
+            elif self._n_notches == 0:
+                logger.warning("no resonator notch at half flux -- skipping CW fallback")
+        return self._n_notches == 1
+
+    def apply(self) -> None:
+        self.operation.measurement_mode = "cw"
+        self._applied = True
+
+    def report_output(self) -> str:
+        return "PulseProbe -> ContinuousWave (1 resonator notch at half flux)"
 
 
 # ---------------------------------------------------------------------------
@@ -331,9 +407,14 @@ class SaturationSpectroscopyVsFlux(ProtocolOperation):
         # call .reset() on it.  There is no fixed window here -- it is rebuilt
         # from the prediction at every flux point -- so a no-op stands in.
         no_window = SimpleNamespace(reset=lambda: None)
+        # "pulse_probe" or "cw"; only ContinuousWaveFallbackCorrection changes it.
+        self.measurement_mode = "pulse_probe"
+        # Half flux tries CW instead of widening the span; zero flux is unchanged.
+        first = (ContinuousWaveFallbackCorrection(self) if window == "half" else
+                 WidenSpanCorrection(self.freq_span, self.span_factor,
+                                     self.max_span_increases))
         self._register_check("flux_coverage", self._check_coverage, [
-            WidenSpanCorrection(self.freq_span, self.span_factor,
-                                self.max_span_increases),
+            first,
             IncreasePowerCorrection(self.drive_gain, no_window,
                                     self.power_increase_factor,
                                     self.max_power_increases),
@@ -445,7 +526,7 @@ class SaturationSpectroscopyVsFlux(ProtocolOperation):
         # g and fr diagnose rather than correct -- they are predictions too, and
         # a centre sitting near the resonator is unreliable however it was
         # computed.  See fluxonium_spectrum.fluxonium_f01.  Diagnosis-only here,
-        # not everywhere: fluxonium_theory_fit fits both for real, and
+        # not everywhere: fluxonium_qubit_fit fits fr for real, and
         # flux_offset_inference reads bare_fr.
         g, fr = self.coupling_g(), self.bare_fr()
         shift = max(abs(dispersive_shift(f, g, fr)) for f in f01)
@@ -457,6 +538,40 @@ class SaturationSpectroscopyVsFlux(ProtocolOperation):
                            f"at {fr:.3f} GHz; predicted centres are unreliable there")
 
         self.probes = self._resonator_probe(self.currents)
+
+    def _count_half_flux_notches(self) -> int:
+        """One resonator trace at the half-flux current -> number of notches
+        (0, 1 or 2) from `fit_lorentzian_notches`.
+
+        Only measure() and load_data() are called, never execute(), so
+        ResonatorSpectroscopy's success updates cannot move readout_freq or
+        the readout window.
+        """
+        half = np.round(float(self.half_current()) / DMT_RESOLUTION) * DMT_RESOLUTION
+        if self.set_flux_current is not None:
+            self.set_flux_current(float(half))
+        elif self.platform_type != PlatformTypes.DUMMY:
+            raise RuntimeError(
+                "No flux current setter was supplied. Construct this operation "
+                "with set_flux_current=<callable> so it can move the flux bias."
+            )
+
+        resonator = ResonatorSpectroscopy(self.steps.params)
+        resonator.measure()
+        resonator.load_data()
+        frequencies = np.asarray(resonator.independents["frequencies"], float)
+        magnitude = np.abs(np.asarray(resonator.dependents["signal"])).reshape(-1)
+        try:
+            n_notches = int(fit_lorentzian_notches(frequencies, magnitude)["n_notches"])
+        except (FloatingPointError, RuntimeError, ValueError) as error:
+            logger.info(f"no resonator notch fit at half flux: {error}")
+            n_notches = 0
+
+        message = (f"Resonator spectroscopy at half flux ({half} uA): "
+                   f"{n_notches} notch(es) found; data at {resonator.data_loc}\n")
+        logger.info(message.strip())
+        self.report_output.append(message)
+        return n_notches
 
     # --- measurement ----------------------------------------------------------
 
@@ -485,7 +600,9 @@ class SaturationSpectroscopyVsFlux(ProtocolOperation):
         restore = [(p, p()) for p in (self.readout_freq, self.start_freq, self.end_freq)]
         try:
             logger.info("Starting qick saturation spectroscopy vs flux measurement")
-            loc, _ = run_and_save_sweep(Sweep(sweep_current) @ PulseProbeSpectroscopy(),
+            program = (ContinuousWaveSpectroscopy if self.measurement_mode == "cw"
+                       else PulseProbeSpectroscopy)
+            loc, _ = run_and_save_sweep(Sweep(sweep_current) @ program(),
                                         "data", self.name)
             logger.info("Measurement complete")
             return loc
@@ -493,6 +610,97 @@ class SaturationSpectroscopyVsFlux(ProtocolOperation):
             for param, value in restore:
                 param(value)
             # self.set_flux_current(np.round(float(self.zero_current) / DMT_RESOLUTION) * DMT_RESOLUTION)
+
+    def _plan_lo_groups(self):
+        """OPX only: the qubit LO each planned flux point is swept from.
+
+        The LO stays fixed and only the IF is swept.  If every pump window can be
+        reached from the current LO it is kept for the whole run; otherwise the
+        windows, taken in order of frequency, share an LO for as long as together
+        they fit in the IF band, so a ~0.1 flux-quantum window still needs only one.
+        Grouping by frequency rather than by flux lets both sides of the f01 minimum
+        at half flux reuse the same LOs.
+
+        Each window centre is then snapped onto its LO's 1 Hz IF grid.  The OPX sweeps
+        whole-Hz IFs, and with the centres on that grid every row comes out with the
+        identical detuning axis that analyze() requires.
+        """
+        params = self.steps.params
+        tone = opx_drive_path(params)
+        max_if = opx_max_if(params)
+        half_span = float(self.freq_span()) / 2
+        lows, highs = self.centers - half_span, self.centers + half_span
+
+        lo, _, sideband = _opx_tone(params, tone)
+        reach = sideband * (np.concatenate([lows, highs]) * 1e6 - lo)
+        if np.abs(reach).max() <= max_if:
+            self.qubit_los = np.full(len(self.centers), float(lo))
+        else:
+            self.qubit_los = np.empty(len(self.centers))
+            by_frequency = np.argsort(self.centers)
+            start = 0
+            while start < len(by_frequency):
+                end = start + 1
+                while (end < len(by_frequency)
+                       and (highs[by_frequency[start:end + 1]].max()
+                            - lows[by_frequency[start:end + 1]].min()) * 1e6 <= 2 * max_if):
+                    end += 1
+                group = by_frequency[start:end]
+                self.qubit_los[group] = opx_place_lo(params, tone, lows[group].min(), highs[group].max())
+                start = end
+
+        centre_ifs = np.round(sideband * (self.centers * 1e6 - self.qubit_los))
+        self.centers = (self.qubit_los + sideband * centre_ifs) / 1e6
+        logger.info(f"qubit LO: {len(np.unique(self.qubit_los))} setting(s), "
+                    f"{', '.join(f'{f / 1e6:.3f}' for f in np.unique(self.qubit_los))} MHz")
+
+    def _measure_opx(self) -> Path:
+        if self.set_flux_current is None:
+            raise RuntimeError(
+                "No flux current setter was supplied. Construct this operation "
+                "with set_flux_current=<callable> so it can move the flux bias."
+            )
+        self._plan_sweep()
+        self._plan_lo_groups()
+        params = self.steps.params
+        tone = opx_drive_path(params)
+        span = float(self.freq_span())
+        currents, centers, probes, los = self.currents, self.centers, self.probes, self.qubit_los
+        lo_param = nestedAttributeFromString(params, f"{tone}.LO")
+        if_param = nestedAttributeFromString(params, f"{tone}.IF")
+
+        @pointer(independent("current", unit="uA"))
+        def sweep_current():
+            for value, centre, probe, lo in zip(currents, centers, probes, los):
+                logger.debug(f"flux {value} uA: pump {centre:.1f}, probe {probe:.1f} MHz, LO {lo / 1e6:.1f} MHz")
+                self.set_flux_current(float(value))
+                if lo != lo_param():
+                    # the qubit IF is meaningless mid-sweep and restored afterwards
+                    qmsweep.config.set_lo(tone, float(lo), keep_rf=False)
+                self.readout_freq(float(probe))
+                self.start_freq(float(centre) - span / 2)
+                self.end_freq(float(centre) + span / 2)
+                yield {"current": float(value)}
+
+        program = (flxm.qubit_ssb_spec_cw_with_average if self.measurement_mode == "cw"
+                   else flxm.qubit_ssb_spec_saturation_with_average)
+        trace = opx_freq_sweep(program, params, tone,
+                               lambda: (self.start_freq(), self.end_freq(), self.steps()),
+                               self.repetitions)
+
+        # Restore your original values (and the qubit LO) once you're done with the sweep
+        restore = [(p, p()) for p in (self.readout_freq, self.start_freq, self.end_freq)]
+        restore += [(lo_param, lo_param()), (if_param, if_param())]
+        qmsweep.config.apply_generators(qubit_on=True)
+        try:
+            logger.info("Starting opx saturation spectroscopy vs flux measurement")
+            loc, _ = run_and_save_sweep(Sweep(sweep_current) @ trace, "data", self.name)
+            logger.info("Measurement complete")
+            return loc
+        finally:
+            for param, value in restore:
+                param(value)
+            qmsweep.config.apply_generators(qubit_on=True)
 
     def _measure_dummy(self) -> Path:
         """Synthetic peaks at the predicted centres, with the same layout."""
@@ -567,6 +775,33 @@ class SaturationSpectroscopyVsFlux(ProtocolOperation):
 
     def _load_data_dummy(self):
         self._load_data("frequency")
+
+    def _load_data_opx(self):
+        """Flux, absolute pump frequency per point (MHz) and signal[flux, frequency].
+
+        One record per flux point holds the swept IFs, the qubit LO they were played
+        against and the averaged signal, so each field folds straight into its
+        (flux, frequency) block.
+        """
+        path = self.data_loc / "data.ddh5"
+        if not path.exists():
+            raise FileNotFoundError(f"File {path} does not exist")
+
+        data = datadict_from_hdf5(path)
+        n_flux, n_freq = int(self.flux_steps()), int(self.steps())
+
+        def grid(name):
+            return np.asarray(data[name]["values"]).reshape((-1, n_flux, n_freq))
+
+        params = self.steps.params
+        frequencies = opx_ssb_to_mhz(params, opx_drive_path(params),
+                                     grid("ssb_frequency")[0], grid("lo_frequency")[0])
+        signal = grid("signal").mean(0)
+        # ascending in frequency along each row, like the qick sweep
+        order = np.argsort(frequencies, axis=-1)
+        self.independents["flux"] = np.asarray(data["current"]["values"]).reshape(-1, n_flux)[0]
+        self.independents["frequencies"] = np.take_along_axis(frequencies, order, axis=-1)
+        self.dependents["signal"] = np.take_along_axis(signal, order, axis=-1)
 
     # --- analysis -------------------------------------------------------------
 
@@ -648,11 +883,30 @@ class SaturationSpectroscopyVsFlux(ProtocolOperation):
         if not np.allclose(detuning, detuning[0]):
             raise ValueError("flux points do not share a common detuning axis")
 
-        # detuning[0], not detuning: the extractor needs one shared 1-D axis,
-        # and the allclose above is what proves every row carries the same one.
-        peak, self.snr = self._extract_peaks(detuning[0], magnitude, flux)
+        extra = {}
+        if self.measurement_mode == "cw":
+            # CW lines are fitted on the complex signal with cw_fit.
+            # `good` is its own acceptance test (dBIC, width, edges,
+            # f0 error), so snr_threshold is not applied -- dBIC is a
+            # different scale.  cw_fit itself warns about the AC-Stark shift.
+            result = cw_fit(detuning[0], np.asarray(self.dependents["signal"]))
+            good = result["good"]
+            peak = np.where(good, result["f0"], np.nan)
+            self.snr = np.where(good, result["dbic"], 0.0)
+            self.found = good
+            extra = dict(f0_err=result["f0_err"], gamma=result["gamma"],
+                         dbic=result["dbic"])
+            message = (f"**Warning:** {self.window}-flux qubit points were taken with "
+                       "Continuous Wave spectroscopy, not PulseProbe; f01 is "
+                       "AC-Stark shifted below the bare qubit frequency.\n")
+            logger.warning(message.strip())
+            self.report_output.append(message)
+        else:
+            # detuning[0], not detuning: the extractor needs one shared 1-D axis,
+            # and the allclose above is what proves every row carries the same one.
+            peak, self.snr = self._extract_peaks(detuning[0], magnitude, flux)
+            self.found = np.isfinite(peak) & (self.snr >= self.snr_threshold())
         self.peak_freq = peak + self.centers
-        self.found = np.isfinite(peak) & (self.snr >= self.snr_threshold())
 
         with DatasetAnalysis(self.data_loc, self.name) as ds:
             ds.add(
@@ -660,6 +914,7 @@ class SaturationSpectroscopyVsFlux(ProtocolOperation):
                 predicted_center=self.centers, probe_frequency=self.probes,
                 peak_frequency=self.peak_freq, snr=self.snr,
                 found=self.found.astype(int),
+                measurement_mode=self.measurement_mode, **extra,
             )
             ds.add_figure(self.name, fig=self._make_figure(flux, frequencies, magnitude))
             image_path = ds._new_file_path(ds.savefolders[1], self.name, suffix="png")
@@ -683,7 +938,8 @@ class SaturationSpectroscopyVsFlux(ProtocolOperation):
         axis.scatter(flux[self.found], self.peak_freq[self.found],
                      s=12, c="lime", linewidths=0, label="fitted peak")
         axis.set(xlabel="Flux current (uA)", ylabel="Frequency (MHz)",
-                 title=f"{self.window} flux")
+                 title=f"{self.window} flux"
+                       + (" (CW)" if self.measurement_mode == "cw" else ""))
         axis.legend(fontsize=8)
         figure.tight_layout()
         return figure
