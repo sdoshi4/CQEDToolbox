@@ -186,6 +186,7 @@ class FluxoniumQubitTheoryFit(ProtocolOperation):
         real data from 43-73 MHz to 2.1 MHz.
         """
         flux, freq = [], []
+        self._qubit_all = ([], [])    # every found point, for the report figure
         for source in self.sources:
             found = np.asarray(getattr(source, "found", []), bool)
             if not found.any():
@@ -194,6 +195,8 @@ class FluxoniumQubitTheoryFit(ProtocolOperation):
             keep = np.abs(phi - 0.5) <= QUBIT_HALF_WIDTH
             flux.append(phi[keep])
             freq.append(np.asarray(source.peak_freq, float)[found][keep] * 1e-3)
+            self._qubit_all[0].extend(phi)
+            self._qubit_all[1].extend(np.asarray(source.peak_freq, float)[found] * 1e-3)
         if not flux:
             return None, None
         flux, freq = np.concatenate(flux), np.concatenate(freq)
@@ -246,6 +249,9 @@ class FluxoniumQubitTheoryFit(ProtocolOperation):
         self.freq_res_dense = freq[best] * 1e-3
 
         stride = max(1, int(best.sum()) // N_RES_TARGET)
+        fitted = np.isfinite(centres)   # every notch, for the report figure
+        self._res_all = (self._flux(np.broadcast_to(currents[:, None], centres.shape)[fitted]),
+                         centres[fitted] * 1e-3)
         return self._flux(currents[best][::stride]), freq[best][::stride] * 1e-3
 
     def _warn_on_data_quality(self):
@@ -333,23 +339,30 @@ class FluxoniumQubitTheoryFit(ProtocolOperation):
                 fr_ghz=self.fr_fit, f01_zero_ghz=self.f01_zero,
                 sigma_f01_mhz=self.sigma_f01, chi2=float(self.fit_result.chisqr),
             )
-            fig, axes = plt.subplots(2, 2, figsize=(11, 6), sharex="col",
-                                     gridspec_kw={"height_ratios": [3, 1]})
-            for col, (flux, meas, model, label) in enumerate((
-                (self.flux_qubit, self.freq_qubit, model_q, "Qubit f01 (GHz)"),
-                (self.flux_res, self.freq_res, model_r, "Resonator (GHz)"),
+            fig, axes = plt.subplots(3, 2, figsize=(11, 9),
+                                     gridspec_kw={"height_ratios": [3, 3, 1]})
+            for col, (flux, meas, model, label, (all_flux, all_freq)) in enumerate((
+                (self.flux_qubit, self.freq_qubit, model_q, "Qubit f01 (GHz)", self._qubit_all),
+                (self.flux_res, self.freq_res, model_r, "Resonator (GHz)", self._res_all),
             )):
-                axes[0, col].plot(flux, meas, "o", ms=4, label="measured")
-                axes[0, col].plot(flux, model, "-", label="joint fit")
+                # Top: every extracted point, with the ones the fit used marked.
+                axes[0, col].plot(all_flux, all_freq, ".", color="0.7", label="extracted")
+                axes[0, col].plot(flux, meas, "o", ms=5, mfc="none", label="used in fit")
                 axes[0, col].set_ylabel(label)
+                axes[0, col].set_title(f"{len(flux)} of {len(all_flux)} points used")
                 axes[0, col].legend(fontsize="small")
-                axes[1, col].plot(flux, (model - meas) * 1e3, ".-")
-                axes[1, col].axhline(0, color="k", lw=0.5)
-                axes[1, col].set_xlabel("External flux ($\\Phi_0$)")
-                axes[1, col].set_ylabel("Residual (MHz)")
-            axes[0, 0].set_title(f"EJ={self.EJ_fit:.4f}  EC={self.EC_fit:.4f}  "
+                axes[1, col].sharex(axes[2, col])
+                axes[1, col].plot(flux, meas, "o", ms=4, label="measured")
+                axes[1, col].plot(flux, model, "-", label="joint fit")
+                axes[1, col].set_ylabel(label)
+                axes[1, col].legend(fontsize="small")
+                axes[2, col].plot(flux, (model - meas) * 1e3, ".-")
+                axes[2, col].axhline(0, color="k", lw=0.5)
+                axes[2, col].set_xlabel("External flux ($\\Phi_0$)")
+                axes[2, col].set_ylabel("Residual (MHz)")
+            axes[1, 0].set_title(f"EJ={self.EJ_fit:.4f}  EC={self.EC_fit:.4f}  "
                                  f"EL={self.EL_fit:.4f} GHz")
-            axes[0, 1].set_title(f"f01(0) = {self.f01_zero:.4f} GHz "
+            axes[1, 1].set_title(f"f01(0) = {self.f01_zero:.4f} GHz "
                                  f"+- {self.sigma_f01:.1f} MHz")
             fig.tight_layout()
             image_path = ds._new_file_path(ds.savefolders[1], self.name, suffix="png")
