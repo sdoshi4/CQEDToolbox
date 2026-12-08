@@ -251,14 +251,16 @@ class FluxOffsetInference(ProtocolOperation):
             logger.warning(self.load_error)
             return
 
-        # Of the equivalent lattice points, take the one needing the least bias
-        # current.  The pipeline's own anchor is an arbitrary member of the
-        # family and can sit outside the swept range entirely.
-        nearest_zero = lambda vals, fallback: (
-            min(vals, key=abs) if vals else fallback
+        # Of the equivalent lattice points, take the one nearest the middle of
+        # the measured sweep, so the downstream qubit spectroscopy has flux room
+        # on both sides of it.  The pipeline's own anchor is an arbitrary member
+        # of the family and can sit outside the swept range entirely.
+        sweep_centre = 0.5 * (float(np.min(cur)) + float(np.max(cur)))
+        nearest_centre = lambda vals, fallback: (
+            min(vals, key=lambda v: abs(v - sweep_centre)) if vals else fallback
         )
-        self.zero_current = nearest_zero(self.result.zero_all, self.result.zero_flux)
-        self.half_current = nearest_zero(self.result.half_all, self.result.half_flux)
+        self.zero_current = nearest_centre(self.result.zero_all, self.result.zero_flux)
+        self.half_current = nearest_centre(self.result.half_all, self.result.half_flux)
         logger.info(
             f"{self.result.status}: zero={self.zero_current}, "
             f"half={self.half_current}, period={self.result.period}"
